@@ -609,4 +609,295 @@ mod tests {
         assert!(third.allowed);
         assert!(third.used_half_open_permit);
     }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_round_robin_assigns_different_providers() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+        let provider_b =
+            Provider::with_id("b".to_string(), "B".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.save_provider("claude", &provider_b).unwrap();
+        db.add_to_failover_queue("claude", "a").unwrap();
+        db.add_to_failover_queue("claude", "b").unwrap();
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        let providers_1 = router
+            .select_providers("claude", Some("session-1"))
+            .await
+            .unwrap();
+        let providers_2 = router
+            .select_providers("claude", Some("session-2"))
+            .await
+            .unwrap();
+
+        assert_ne!(providers_1[0].id, providers_2[0].id);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_same_session_returns_same_provider() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+        let provider_b =
+            Provider::with_id("b".to_string(), "B".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.save_provider("claude", &provider_b).unwrap();
+        db.add_to_failover_queue("claude", "a").unwrap();
+        db.add_to_failover_queue("claude", "b").unwrap();
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        let first = router
+            .select_providers("claude", Some("session-x"))
+            .await
+            .unwrap();
+        let second = router
+            .select_providers("claude", Some("session-x"))
+            .await
+            .unwrap();
+
+        assert_eq!(first[0].id, second[0].id);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_no_session_id_returns_first_in_queue() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+        let provider_b =
+            Provider::with_id("b".to_string(), "B".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.save_provider("claude", &provider_b).unwrap();
+        db.add_to_failover_queue("claude", "a").unwrap();
+        db.add_to_failover_queue("claude", "b").unwrap();
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        let providers = router.select_providers("claude", None).await.unwrap();
+
+        assert_eq!(providers[0].id, "a");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_single_provider_queue_all_sessions_same() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.add_to_failover_queue("claude", "a").unwrap();
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        let p1 = router
+            .select_providers("claude", Some("s1"))
+            .await
+            .unwrap();
+        let p2 = router
+            .select_providers("claude", Some("s2"))
+            .await
+            .unwrap();
+        let p3 = router
+            .select_providers("claude", Some("s3"))
+            .await
+            .unwrap();
+
+        assert_eq!(p1[0].id, "a");
+        assert_eq!(p2[0].id, "a");
+        assert_eq!(p3[0].id, "a");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_binding_invalidated_when_provider_removed() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+        let provider_b =
+            Provider::with_id("b".to_string(), "B".to_string(), json!({}), None);
+        let provider_c =
+            Provider::with_id("c".to_string(), "C".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.save_provider("claude", &provider_b).unwrap();
+        db.save_provider("claude", &provider_c).unwrap();
+        db.add_to_failover_queue("claude", "a").unwrap();
+        db.add_to_failover_queue("claude", "b").unwrap();
+        db.add_to_failover_queue("claude", "c").unwrap();
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        // session-s binds to a provider (round-robin will assign one)
+        let first = router
+            .select_providers("claude", Some("session-s"))
+            .await
+            .unwrap();
+        let bound_id = first[0].id.clone();
+
+        // Remove the bound provider from the failover queue
+        db.remove_from_failover_queue("claude", &bound_id).unwrap();
+
+        // The binding is now invalid; the session should be reassigned
+        let second = router
+            .select_providers("claude", Some("session-s"))
+            .await
+            .unwrap();
+
+        assert_ne!(second[0].id, bound_id);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_failover_disabled_ignores_session_id() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+        let provider_b =
+            Provider::with_id("b".to_string(), "B".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.save_provider("claude", &provider_b).unwrap();
+        db.set_current_provider("claude", "a").unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        let providers = router
+            .select_providers("claude", Some("some-session"))
+            .await
+            .unwrap();
+
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "a");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_bound_provider_circuit_open_falls_through() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        db.update_circuit_breaker_config(&CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_seconds: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+        let provider_b =
+            Provider::with_id("b".to_string(), "B".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.save_provider("claude", &provider_b).unwrap();
+        db.add_to_failover_queue("claude", "a").unwrap();
+        db.add_to_failover_queue("claude", "b").unwrap();
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        // Determine which provider session-s is bound to
+        let first = router
+            .select_providers("claude", Some("session-s"))
+            .await
+            .unwrap();
+        let bound_id = first[0].id.clone();
+        let other_id = if bound_id == "a" { "b" } else { "a" };
+
+        // Trip the circuit breaker on the bound provider
+        router
+            .record_result(&bound_id, "claude", false, false, Some("fail".to_string()))
+            .await
+            .unwrap();
+
+        // The bound provider's circuit is open; should fall through to the other
+        let second = router
+            .select_providers("claude", Some("session-s"))
+            .await
+            .unwrap();
+
+        assert_eq!(second[0].id, other_id);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_lru_eviction_when_over_capacity() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+
+        let provider_a =
+            Provider::with_id("a".to_string(), "A".to_string(), json!({}), None);
+        let provider_b =
+            Provider::with_id("b".to_string(), "B".to_string(), json!({}), None);
+
+        db.save_provider("claude", &provider_a).unwrap();
+        db.save_provider("claude", &provider_b).unwrap();
+        db.add_to_failover_queue("claude", "a").unwrap();
+        db.add_to_failover_queue("claude", "b").unwrap();
+
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let router = ProviderRouter::new(db);
+
+        // Create 101 unique session bindings (exceeds the 100 capacity threshold)
+        for i in 0..101 {
+            let session_id = format!("session-{:03}", i);
+            let _ = router
+                .select_providers("claude", Some(&session_id))
+                .await
+                .unwrap();
+        }
+
+        let bindings = router.get_session_bindings("claude").await;
+        // After LRU eviction (removes 20 oldest), we should have fewer than 101
+        assert!(bindings.len() <= 100);
+    }
 }
