@@ -139,6 +139,15 @@ pub struct ProviderHealth {
     pub updated_at: String,
 }
 
+/// Session 绑定信息（用于前端展示）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionBindingInfo {
+    pub session_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub last_access_at: String,
+}
+
 /// Live 配置备份记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveBackup {

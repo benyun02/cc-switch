@@ -407,3 +407,12 @@ pub async fn get_circuit_breaker_stats(
     let _ = (state, provider_id, app_type);
     Ok(None)
 }
+
+/// 获取 Session 绑定状态
+#[tauri::command]
+pub async fn get_session_bindings(
+    state: tauri::State<'_, AppState>,
+    app_type: String,
+) -> Result<Vec<SessionBindingInfo>, String> {
+    state.proxy_service.get_session_bindings(&app_type).await
+}

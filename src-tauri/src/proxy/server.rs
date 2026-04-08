@@ -354,4 +354,24 @@ impl ProxyServer {
             .reset_provider_breaker(provider_id, app_type)
             .await;
     }
+
+    /// 获取 Session 绑定状态
+    pub async fn get_session_bindings(&self, app_type: &str) -> Vec<SessionBindingInfo> {
+        let raw = self.state.provider_router.get_session_bindings(app_type).await;
+        let providers = self.state.db.get_all_providers(app_type).unwrap_or_default();
+        raw.into_iter()
+            .map(|(session_id, provider_id, last_access_at)| {
+                let provider_name = providers
+                    .get(&provider_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| provider_id.clone());
+                SessionBindingInfo {
+                    session_id,
+                    provider_id,
+                    provider_name,
+                    last_access_at,
+                }
+            })
+            .collect()
+    }
 }

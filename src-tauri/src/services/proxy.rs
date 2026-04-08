@@ -1933,6 +1933,18 @@ impl ProxyService {
         }
         Ok(())
     }
+
+    /// 获取 Session 绑定状态
+    pub async fn get_session_bindings(
+        &self,
+        app_type: &str,
+    ) -> Result<Vec<SessionBindingInfo>, String> {
+        if let Some(server) = self.server.read().await.as_ref() {
+            Ok(server.get_session_bindings(app_type).await)
+        } else {
+            Ok(vec![])
+        }
+    }
 }
 
 #[cfg(test)]
