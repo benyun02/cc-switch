@@ -9,6 +9,7 @@ use crate::provider::Provider;
 use crate::proxy::circuit_breaker::{AllowResult, CircuitBreaker, CircuitBreakerConfig};
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -18,6 +19,11 @@ pub struct ProviderRouter {
     db: Arc<Database>,
     /// 熔断器管理器 - key 格式: "app_type:provider_id"
     circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
+    /// Session → (bound provider_id, last access time)
+    /// Key format: "app_type:session_id"
+    session_bindings: Arc<RwLock<HashMap<String, (String, std::time::Instant)>>>,
+    /// Atomic counter for Round-Robin slot assignment
+    next_slot: Arc<AtomicUsize>,
 }
 
 impl ProviderRouter {
@@ -26,6 +32,8 @@ impl ProviderRouter {
         Self {
             db,
             circuit_breakers: Arc::new(RwLock::new(HashMap::new())),
+            session_bindings: Arc::new(RwLock::new(HashMap::new())),
+            next_slot: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -34,7 +42,7 @@ impl ProviderRouter {
     /// 返回按优先级排序的可用供应商列表：
     /// - 故障转移关闭时：仅返回当前供应商
     /// - 故障转移开启时：仅使用故障转移队列，按队列顺序依次尝试（P1 → P2 → ...）
-    pub async fn select_providers(&self, app_type: &str) -> Result<Vec<Provider>, AppError> {
+    pub async fn select_providers(&self, app_type: &str, session_id: Option<&str>) -> Result<Vec<Provider>, AppError> {
         let mut result = Vec::new();
         let mut total_providers = 0usize;
         let mut circuit_open_count = 0usize;
@@ -49,10 +57,9 @@ impl ProviderRouter {
         };
 
         if auto_failover_enabled {
-            // 故障转移开启：仅按队列顺序依次尝试（P1 → P2 → ...）
+            // 获取故障转移队列（有序）
             let all_providers = self.db.get_all_providers(app_type)?;
 
-            // 使用 DAO 返回的排序结果，确保和前端展示一致
             let ordered_ids: Vec<String> = self
                 .db
                 .get_failover_queue(app_type)?
@@ -61,9 +68,50 @@ impl ProviderRouter {
                 .collect();
 
             total_providers = ordered_ids.len();
+            if total_providers == 0 {
+                log::warn!("[{app_type}] [FO-005] 未配置供应商");
+                return Err(AppError::NoProvidersConfigured);
+            }
 
-            for provider_id in ordered_ids {
-                let Some(provider) = all_providers.get(&provider_id).cloned() else {
+            // 决定起始位置
+            let start_index = if let Some(sid) = session_id {
+                if sid.is_empty() {
+                    0 // 空 session_id 回退到队列第一个
+                } else {
+                    let binding_key = format!("{app_type}:{sid}");
+                    let bindings = self.session_bindings.read().await;
+
+                    if let Some((bound_provider_id, _)) = bindings.get(&binding_key) {
+                        // 已有绑定：查找 provider_id 在队列中的位置
+                        if let Some(pos) = ordered_ids.iter().position(|id| id == *bound_provider_id) {
+                            drop(bindings);
+                            // 更新 last_access_time
+                            let mut bindings = self.session_bindings.write().await;
+                            if let Some(entry) = bindings.get_mut(&binding_key) {
+                                entry.1 = std::time::Instant::now();
+                            }
+                            pos
+                        } else {
+                            // 绑定的 provider 已不在队列中，需要重新分配
+                            drop(bindings);
+                            self.assign_new_binding(app_type, &binding_key, &ordered_ids).await
+                        }
+                    } else {
+                        // 无绑定，分配新的
+                        drop(bindings);
+                        self.assign_new_binding(app_type, &binding_key, &ordered_ids).await
+                    }
+                }
+            } else {
+                0 // 无 session_id，回退到队列第一个
+            };
+
+            // 从 start_index 开始，跳过熔断的供应商，构建可用列表
+            for i in 0..ordered_ids.len() {
+                let idx = (start_index + i) % ordered_ids.len();
+                let provider_id = &ordered_ids[idx];
+
+                let Some(provider) = all_providers.get(provider_id).cloned() else {
                     continue;
                 };
 
@@ -256,6 +304,58 @@ impl ProviderRouter {
 
         breaker
     }
+
+    /// 为新 Session 分配一个 Round-Robin slot
+    async fn assign_new_binding(
+        &self,
+        app_type: &str,
+        binding_key: &str,
+        ordered_ids: &[String],
+    ) -> usize {
+        let mut bindings = self.session_bindings.write().await;
+
+        // LRU 清理：超过 100 条时淘汰最久未访问的 20 条
+        if bindings.len() > 100 {
+            let mut entries: Vec<_> = bindings
+                .iter()
+                .filter(|(k, _)| k.starts_with(&format!("{app_type}:")))
+                .map(|(k, (_, t))| (k.clone(), *t))
+                .collect();
+            entries.sort_by_key(|(_, t)| *t);
+            let to_evict = entries.iter().take(20).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+            for key in to_evict {
+                bindings.remove(&key);
+            }
+        }
+
+        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed) % ordered_ids.len();
+        let provider_id = ordered_ids[slot].clone();
+        bindings.insert(binding_key.to_string(), (provider_id, std::time::Instant::now()));
+        slot
+    }
+
+    /// 获取当前 Session 绑定列表（用于前端展示）
+    pub async fn get_session_bindings(&self, app_type: &str) -> Vec<(String, String, String)> {
+        let bindings = self.session_bindings.read().await;
+        let prefix = format!("{app_type}:");
+        bindings
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, (provider_id, last_access))| {
+                let session_id = k.strip_prefix(&prefix).unwrap_or(k).to_string();
+                let elapsed = last_access.elapsed();
+                let secs = elapsed.as_secs();
+                let time_desc = if secs < 60 {
+                    format!("{}s ago", secs)
+                } else if secs < 3600 {
+                    format!("{}m ago", secs / 60)
+                } else {
+                    format!("{}h ago", secs / 3600)
+                };
+                (session_id, provider_id.clone(), time_desc)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -343,7 +443,7 @@ mod tests {
         db.add_to_failover_queue("claude", "b").unwrap();
 
         let router = ProviderRouter::new(db.clone());
-        let providers = router.select_providers("claude").await.unwrap();
+        let providers = router.select_providers("claude", None).await.unwrap();
 
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, "a");
@@ -376,7 +476,7 @@ mod tests {
         db.update_proxy_config_for_app(config).await.unwrap();
 
         let router = ProviderRouter::new(db.clone());
-        let providers = router.select_providers("claude").await.unwrap();
+        let providers = router.select_providers("claude", None).await.unwrap();
 
         assert_eq!(providers.len(), 2);
         // 故障转移开启时：仅按队列顺序选择（忽略当前供应商）
@@ -408,7 +508,7 @@ mod tests {
         db.update_proxy_config_for_app(config).await.unwrap();
 
         let router = ProviderRouter::new(db.clone());
-        let providers = router.select_providers("claude").await.unwrap();
+        let providers = router.select_providers("claude", None).await.unwrap();
 
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, "b");
@@ -451,7 +551,7 @@ mod tests {
             .await
             .unwrap();
 
-        let providers = router.select_providers("claude").await.unwrap();
+        let providers = router.select_providers("claude", None).await.unwrap();
         assert_eq!(providers.len(), 2);
 
         assert!(router.allow_provider_request("b", "claude").await.allowed);
