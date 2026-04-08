@@ -237,3 +237,17 @@ export function useUpdateAppProxyConfig() {
     },
   });
 }
+
+// ========== Session 绑定 Hooks ==========
+
+/**
+ * 获取 Session 绑定状态
+ */
+export function useSessionBindings(appType: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["sessionBindings", appType],
+    queryFn: () => proxyApi.getSessionBindings(appType),
+    refetchInterval: 5000,
+    enabled,
+  });
+}

@@ -6,6 +6,7 @@ import type {
   ProxyTakeoverStatus,
   GlobalProxyConfig,
   AppProxyConfig,
+  SessionBindingInfo,
 } from "@/types/proxy";
 
 export const proxyApi = {
@@ -116,5 +117,12 @@ export const proxyApi = {
   // 设置计费模式来源
   async setPricingModelSource(appType: string, value: string): Promise<void> {
     return invoke("set_pricing_model_source", { appType, value });
+  },
+
+  // ========== Session 绑定 API ==========
+
+  // 获取 Session 绑定状态
+  async getSessionBindings(appType: string): Promise<SessionBindingInfo[]> {
+    return invoke("get_session_bindings", { appType });
   },
 };

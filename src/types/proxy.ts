@@ -135,3 +135,10 @@ export interface AppProxyConfig {
   circuitErrorRateThreshold: number;
   circuitMinRequests: number;
 }
+
+export interface SessionBindingInfo {
+  session_id: string;
+  provider_id: string;
+  provider_name: string;
+  last_access_at: string;
+}

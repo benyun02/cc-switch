@@ -25,8 +25,10 @@ import {
   useSetProxyTakeoverForApp,
   useGlobalProxyConfig,
   useUpdateGlobalProxyConfig,
+  useSessionBindings,
 } from "@/lib/query/proxy";
-import type { ProxyStatus } from "@/types/proxy";
+import { useAutoFailoverEnabled } from "@/lib/query/failover";
+import type { ProxyStatus, SessionBindingInfo } from "@/types/proxy";
 import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion } from "framer-motion";
 
@@ -71,6 +73,29 @@ export function ProxyPanel({
   const { data: claudeQueue = [] } = useFailoverQueue("claude");
   const { data: codexQueue = [] } = useFailoverQueue("codex");
   const { data: geminiQueue = [] } = useFailoverQueue("gemini");
+
+  // 获取各应用自动故障转移开关状态
+  const { data: claudeFailoverEnabled } = useAutoFailoverEnabled("claude");
+  const { data: codexFailoverEnabled } = useAutoFailoverEnabled("codex");
+  const { data: geminiFailoverEnabled } = useAutoFailoverEnabled("gemini");
+  const anyFailoverEnabled =
+    claudeFailoverEnabled || codexFailoverEnabled || geminiFailoverEnabled;
+
+  // 获取各应用的 Session 绑定
+  const { data: claudeBindings = [] } = useSessionBindings(
+    "claude",
+    !!claudeFailoverEnabled,
+  );
+  const { data: codexBindings = [] } = useSessionBindings(
+    "codex",
+    !!codexFailoverEnabled,
+  );
+  const { data: geminiBindings = [] } = useSessionBindings(
+    "gemini",
+    !!geminiFailoverEnabled,
+  );
+  const totalBindings =
+    claudeBindings.length + codexBindings.length + geminiBindings.length;
 
   const handleTakeoverChange = async (appType: string, enabled: boolean) => {
     try {
@@ -440,6 +465,50 @@ export function ProxyPanel({
                   )}
                 </div>
               )}
+
+              {/* [6b] Session bindings — visible when any auto-failover is enabled */}
+              {anyFailoverEnabled && (
+                <div className="pt-3 border-t border-border space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Activity className="h-3.5 w-3.5 text-muted-foreground" />
+                      <p className="text-xs text-muted-foreground">
+                        Session Bindings
+                      </p>
+                    </div>
+                    <span className="text-xs text-muted-foreground">
+                      {totalBindings}
+                    </span>
+                  </div>
+
+                  {totalBindings === 0 ? (
+                    <p className="text-xs text-muted-foreground px-2">
+                      No active session bindings yet
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {claudeBindings.length > 0 && (
+                        <SessionBindingGroup
+                          appLabel="Claude"
+                          bindings={claudeBindings}
+                        />
+                      )}
+                      {codexBindings.length > 0 && (
+                        <SessionBindingGroup
+                          appLabel="Codex"
+                          bindings={codexBindings}
+                        />
+                      )}
+                      {geminiBindings.length > 0 && (
+                        <SessionBindingGroup
+                          appLabel="Gemini"
+                          bindings={geminiBindings}
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* [7] Stats cards */}
@@ -712,6 +781,76 @@ function ProviderQueueItem({
       <ProviderHealthBadge
         consecutiveFailures={health?.consecutive_failures ?? 0}
       />
+    </div>
+  );
+}
+
+// ========== Session 绑定组件 ==========
+
+interface SessionBindingGroupProps {
+  appLabel: string;
+  bindings: SessionBindingInfo[];
+}
+
+function SessionBindingGroup({ appLabel, bindings }: SessionBindingGroupProps) {
+  const formatLastAccess = (iso: string): string => {
+    const now = Date.now();
+    const then = new Date(iso).getTime();
+    const diffMs = now - then;
+    const diffSec = Math.floor(diffMs / 1000);
+    if (diffSec < 60) return `${diffSec}s ago`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    const diffDay = Math.floor(diffHr / 24);
+    return `${diffDay}d ago`;
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2 px-2">
+        <span className="text-xs font-semibold text-foreground/80">
+          {appLabel}
+        </span>
+        <span className="text-xs text-muted-foreground">
+          ({bindings.length})
+        </span>
+        <div className="flex-1 h-px bg-border/50" />
+      </div>
+
+      <div className="space-y-1">
+        {bindings.slice(0, 10).map((binding) => (
+          <div
+            key={binding.session_id}
+            className="flex items-center justify-between rounded-md border border-border bg-background/60 px-3 py-1.5 text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span
+                className="font-mono text-muted-foreground truncate"
+                title={binding.session_id}
+              >
+                {binding.session_id.length > 12
+                  ? `${binding.session_id.slice(0, 6)}...${binding.session_id.slice(-4)}`
+                  : binding.session_id}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 flex-shrink-0 ml-2">
+              <span className="font-medium text-foreground truncate max-w-[120px]">
+                {binding.provider_name}
+              </span>
+              <span className="text-muted-foreground">
+                {formatLastAccess(binding.last_access_at)}
+              </span>
+            </div>
+          </div>
+        ))}
+        {bindings.length > 10 && (
+          <p className="text-xs text-muted-foreground px-3">
+            +{bindings.length - 10} more
+          </p>
+        )}
+      </div>
     </div>
   );
 }
